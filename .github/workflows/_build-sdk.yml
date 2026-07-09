@@ -35,14 +35,14 @@ jobs:
       matrix:
         include:
           - platform: windows-arm64
-            runner: windows-11-arm
+            runner: windows-arm64
             preset: arm64-windows-snapdragon-release
           - platform: linux-arm64
-            runner: ubuntu-latest
+            runner: linux-x86
             preset: arm64-linux-snapdragon-release
             container_image: docker.io/qualcomm/geniex-toolchain-linux:v0.1.0
           - platform: android-arm64
-            runner: ubuntu-latest
+            runner: linux-x86
             preset: arm64-android-snapdragon-release
             container_image: docker.io/qualcomm/geniex-toolchain-android:v0.1.0
     runs-on: ${{ matrix.runner }}
