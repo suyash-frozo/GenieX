@@ -14,7 +14,9 @@ import argparse
 import json
 import logging
 import os
+import platform
 import re
+import resource
 import sys
 import threading
 import time
@@ -147,6 +149,52 @@ _GREEN = '\x1b[32m' if _ANSI else ''
 _RESET = '\x1b[0m' if _ANSI else ''
 
 
+def _peak_rss_mb() -> float:
+    """Return the process peak RSS in MiB.
+
+    macOS ``getrusage`` reports bytes; Linux reports KiB. Falls back to 0
+    on platforms that don't support ``RUSAGE_SELF``.
+    """
+    try:
+        usage = resource.getrusage(resource.RUSAGE_SELF)
+        rss = usage.ru_maxrss
+        if platform.system() == 'Darwin':
+            return rss / (1024 * 1024)  # bytes → MiB
+        return rss / 1024  # KiB → MiB
+    except Exception:  # noqa: BLE001
+        return 0.0
+
+
+def _build_profile_json(
+    profile,
+    *,
+    model_meta: dict,
+    model_name: str,
+    load_time_s: float,
+) -> dict:
+    """Build a machine-readable profile report from a generation's ProfileData."""
+    return {
+        'model': model_name,
+        'backend': model_meta.get('backend'),
+        'device': model_meta.get('device'),
+        'quantization': model_meta.get('precision'),
+        'performance': {
+            'ttft_ms': round(profile.ttft / 1e3, 1) if profile.ttft else None,
+            'prefill_speed_tok_s': round(profile.prefill_speed, 1),
+            'decode_speed_tok_s': round(profile.decode_speed, 1),
+            'prompt_tokens': profile.prompt_tokens,
+            'generated_tokens': profile.generated_tokens,
+            'prompt_time_ms': round(profile.prompt_time / 1e3, 1) if profile.prompt_time else None,
+            'decode_time_ms': round(profile.decode_time / 1e3, 1) if profile.decode_time else None,
+            'load_time_s': round(load_time_s, 2),
+        },
+        'memory': {
+            'peak_rss_mb': round(_peak_rss_mb(), 1),
+        },
+        'stop_reason': profile.stop_reason,
+    }
+
+
 def _run_turn(
     model,
     history: list[dict],
@@ -155,7 +203,9 @@ def _run_turn(
     temperature: float,
     *,
     is_vlm: bool,
+    output_stream=None,
 ) -> None:
+    out = output_stream or sys.stdout
     images: list[str] = []
     audios: list[str] = []
     if is_vlm:
@@ -191,9 +241,10 @@ def _run_turn(
     streamer = model.generate(prompt, **gen_kwargs)
     try:
         for chunk in streamer:
-            print(chunk, end='', flush=True)
+            out.write(chunk)
+            out.flush()
             reply_parts.append(chunk)
-        print()
+        out.write('\n')
     except KeyboardInterrupt:
         # Ctrl-C mid-generation: ask the C side to stop at the next token
         # boundary, then drain the queue so the streamer thread publishes
@@ -201,18 +252,21 @@ def _run_turn(
         streamer.cancel()
         try:
             for chunk in streamer:
-                print(chunk, end='', flush=True)
+                out.write(chunk)
+                out.flush()
                 reply_parts.append(chunk)
         except BaseException:
             pass
-        print()
+        out.write('\n')
 
     if streamer.output is not None:
+        # Stash last output so --profile can retrieve it.
+        model._last_output = streamer.output
         p = streamer.output.profile
         stop = p.stop_reason or 'unknown'
-        print(
+        out.write(
             f'\n{_CYAN}— {p.decode_speed:.1f} tok/s · {p.generated_tokens} tok'
-            f' · {p.ttft / 1e6:.1f} s first token · stop: {stop} —{_RESET}\n'
+            f' · {p.ttft / 1e6:.1f} s first token · stop: {stop} —{_RESET}\n\n'
         )
     history.append({'role': 'assistant', 'content': ''.join(reply_parts)})
 
@@ -313,6 +367,11 @@ def _cmd_devices(_args: argparse.Namespace) -> int:
 
 
 def _cmd_chat(args: argparse.Namespace) -> int:
+    profile_mode = getattr(args, 'profile', False)
+    if profile_mode and args.prompt is None:
+        print('error: --profile requires --prompt (single-turn mode)', file=sys.stderr)
+        return 2
+
     _ensure_downloaded(
         args.model,
         args.quant,
@@ -323,8 +382,10 @@ def _cmd_chat(args: argparse.Namespace) -> int:
     )
 
     name = f'{args.model}:{args.quant}' if args.quant else args.model
-    sys.stdout.write(f'{_DIM}loading {name} ...{_RESET} ')
-    sys.stdout.flush()
+    # In profile mode, suppress loading messages so stdout is clean JSON.
+    out = sys.stderr if profile_mode else sys.stdout
+    out.write(f'{_DIM}loading {name} ...{_RESET} ')
+    out.flush()
     t0 = time.monotonic()
     model = AutoModelForCausalLM.from_pretrained(
         args.model,
@@ -332,21 +393,45 @@ def _cmd_chat(args: argparse.Namespace) -> int:
         device_map=args.device,
         n_ctx=args.n_ctx,
     )
-    elapsed = time.monotonic() - t0
+    load_time = time.monotonic() - t0
     is_vlm = isinstance(model, GenieXVLM)
     model_type = 'vlm' if is_vlm else 'llm'
     meta = getattr(model, '_meta', None) or {}
     plugin_id = meta.get('backend')
     device_id = meta.get('device')
     where = f'{plugin_id}:{device_id}' if plugin_id and device_id else (plugin_id or args.device)
-    print(f'{_DIM}done ({model_type}, {elapsed:.1f}s, {where}){_RESET}')
+    out.write(f'{_DIM}done ({model_type}, {load_time:.1f}s, {where}){_RESET}\n')
 
     try:
         if args.prompt is not None:
             history: list[dict] = []
             if args.system:
                 history.append({'role': 'system', 'content': args.system})
-            _run_turn(model, history, args.prompt, args.max_tokens, args.temperature, is_vlm=is_vlm)
+
+            if profile_mode:
+                # Single-turn with JSON profile output. Generation text goes to
+                # stderr; the structured profile goes to stdout.
+                _run_turn(
+                    model,
+                    history,
+                    args.prompt,
+                    args.max_tokens,
+                    args.temperature,
+                    is_vlm=is_vlm,
+                    output_stream=sys.stderr,
+                )
+                # Retrieve the last generation's profile from the model.
+                last_output = getattr(model, '_last_output', None)
+                if last_output and last_output.profile:
+                    report = _build_profile_json(
+                        last_output.profile,
+                        model_meta=meta,
+                        model_name=name,
+                        load_time_s=load_time,
+                    )
+                    print(json.dumps(report, indent=2))
+            else:
+                _run_turn(model, history, args.prompt, args.max_tokens, args.temperature, is_vlm=is_vlm)
         else:
             if is_vlm:
                 print(
@@ -554,6 +639,16 @@ def _build_parser() -> argparse.ArgumentParser:
             "'auto' | 'cpu' | 'gpu' | 'npu' | 'hybrid' | '<plugin>' | "
             "'<plugin>:<device>' (default: hybrid for llama_cpp, npu for "
             "qairt; run 'geniex-py devices' to list concrete ids)"
+        ),
+    )
+    chat.add_argument(
+        '--profile',
+        action='store_true',
+        help=(
+            'Emit a JSON profile report to stdout after generation. '
+            'Includes TTFT, decode speed, peak RSS, backend placement, and '
+            'model metadata. Requires --prompt (single-turn mode). '
+            'Useful for CI/CD pipelines and automated benchmarking.'
         ),
     )
     _add_hub_args(chat)
